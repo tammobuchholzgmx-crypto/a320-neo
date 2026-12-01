@@ -1153,7 +1153,7 @@
 
   /* ===== Zoom im Punkteverlauf ===== */
   .zoom-bar{ display:flex; gap:6px; margin:2px 0 10px; }
-  .zoom-bar button{ flex:1 1 auto; border:1px solid var(--line); background:var(--panel-2); color:var(--text-dim); font:600 12px 'Inter',sans-serif; padding:7px 4px; border-radius:9px; cursor:pointer; }
+  .zoom-bar button{ flex:1 1 auto; white-space:nowrap; border:1px solid var(--line); background:var(--panel-2); color:var(--text-dim); font:600 12px 'Inter',sans-serif; padding:7px 3px; border-radius:9px; cursor:pointer; }
   .zoom-bar button.on{ background:var(--accent); border-color:var(--accent); color:#fff; }
   .zoom-bar button:disabled{ opacity:.35; cursor:default; }
   .zoom-bar .zoom-arrow{ flex:0 0 34px; font-size:16px; line-height:1; padding:5px 0; }
@@ -3506,18 +3506,13 @@ function openChartModal(){
 
   applyChartDefaults();
   const bigOpts = trendOptions(7, true);
-  bigOpts.plugins.tooltip.callbacks.label = (item)=>{
-    const d = item.dataset.data, i = item.dataIndex;
-    const gain = d[i] - (i > 0 ? d[i-1] : 0);
-    return ` ${item.dataset.label}: ${item.formattedValue}${gain ? ` (+${gain})` : ""}`;
-  };
   bigChartInstance = new Chart(document.getElementById("bigChart"), {
     type: "line",
     data: { labels, datasets: bigDatasets },
     options: bigOpts,
     plugins: [crosshairPlugin],
   });
-  setupChartZoom(bigChartInstance, labels.length);
+  setupChartZoom(bigChartInstance, labels.length, lastViewedEntries, lastViewedDate);
 
   categoryChartInstance = new Chart(document.getElementById("categoryChart"), {
     type: "bar",
@@ -3533,15 +3528,37 @@ function openChartModal(){
 }
 
 // Zoom im großen Punkteverlauf: Tippen auf den Graphen zoomt an die getippte Stelle
-// (Monat → 14 → 7 → 3 Tage → zurück), die Chips springen auf die letzten N Tage.
-function setupChartZoom(chart, total){
+// (Monat → 14 → 7 → 3 Tage → 1 Tag), die Chips springen auf die letzten N Tage.
+// Die Tagesansicht zeigt den Verlauf über die Stunden (aus created_at der Einträge).
+function setupChartZoom(chart, total, entries, viewedDate){
   const last = total - 1;
   const sizes = [14, 7, 3].filter(n=> n < total);
-  let min = 0, max = last;
+  let min = 0, max = last, dayIdx = null;
   const bar = document.getElementById("zoomBar"), hint = document.getElementById("zoomHint");
-  if(!sizes.length){ bar.style.display = "none"; hint.style.display = "none"; return; }
+  const dailyLabels = chart.data.labels.slice();
+  const dailyData = chart.data.datasets.map(ds=> ds.data.slice());
+  const dailyTension = chart.data.datasets.map(ds=> ds.tension);
+  const yr = viewedDate.getFullYear(), mo = viewedDate.getMonth();
+  const dayDate = i=> new Date(yr, mo, i + 1);
+  const dayName = i=> dayDate(i).toLocaleDateString('de-DE', { weekday:'long', day:'numeric', month:'long' });
+
+  const fitY = (lo, hi)=>{
+    const y = chart.options.scales.y;
+    let vlo = Infinity, vhi = -Infinity;
+    chart.data.datasets.forEach(ds=> { for(let i = lo; i <= hi; i++){ vlo = Math.min(vlo, ds.data[i]); vhi = Math.max(vhi, ds.data[i]); } });
+    const pad = Math.max(5, (vhi - vlo) * 0.15);
+    y.beginAtZero = false; y.min = Math.max(0, Math.floor(vlo - pad)); y.max = Math.ceil(vhi + pad);
+  };
+
+  const leaveDay = ()=>{
+    if(dayIdx === null) return;
+    dayIdx = null;
+    chart.data.labels = dailyLabels.slice();
+    chart.data.datasets.forEach((ds, k)=>{ ds.data = dailyData[k].slice(); ds.tension = dailyTension[k]; });
+  };
 
   const apply = (lo, hi)=>{
+    leaveDay();
     const w = Math.min(total, Math.max(1, hi - lo + 1));
     lo = Math.max(0, Math.min(lo, total - w)); hi = lo + w - 1;
     min = lo; max = hi;
@@ -3550,44 +3567,98 @@ function setupChartZoom(chart, total){
     // Category-Achse: min/max werden als Label-Wert gelesen (Labels sind 1..N), nicht als Index.
     x.min = zoomed ? chart.data.labels[lo] : undefined; x.max = zoomed ? chart.data.labels[hi] : undefined;
     x.ticks.maxTicksLimit = zoomed ? Math.min(w, 8) : 7;
-    if(zoomed){
-      let vlo = Infinity, vhi = -Infinity;
-      chart.data.datasets.forEach(ds=> { for(let i = lo; i <= hi; i++){ vlo = Math.min(vlo, ds.data[i]); vhi = Math.max(vhi, ds.data[i]); } });
-      const pad = Math.max(5, (vhi - vlo) * 0.15);
-      y.beginAtZero = false; y.min = Math.max(0, Math.floor(vlo - pad)); y.max = Math.ceil(vhi + pad);
-    } else { y.beginAtZero = true; y.min = undefined; y.max = undefined; }
+    if(zoomed) fitY(lo, hi);
+    else { y.beginAtZero = true; y.min = undefined; y.max = undefined; }
     chart.data.datasets.forEach(ds=>{
       ds.pointRadius = ds.data.map((_, i)=> (zoomed && w <= 14) ? 3 : (i === total - 1 ? 5 : 0));
     });
     chart.update();
     render();
   };
+
+  // Tagesansicht: Stand zu jeder vollen Stunde (Monatspunkte, damit es zum restlichen Graphen passt)
+  const showDay = (i)=>{
+    i = Math.max(0, Math.min(last, i));
+    const start = dayDate(i), end = new Date(yr, mo, i + 2);
+    const now = new Date();
+    const isToday = now >= start && now < end;
+    const hours = isToday ? Math.min(24, now.getHours() + 1) : 24;
+    if(dayIdx === null) leaveDay();
+    dayIdx = i;
+    chart.data.labels = Array.from({ length: hours + 1 }, (_, h)=> (isToday && h === hours) ? "jetzt" : `${h}:00`);
+    chart.data.datasets.forEach((ds, k)=>{
+      const pid = PLAYERS[k].id;
+      const base = i > 0 ? dailyData[k][i - 1] : 0;
+      const perHour = new Array(24).fill(0);
+      entries.forEach(e=>{
+        if(e.player_id !== pid) return;
+        const d = new Date(e.created_at);
+        if(d >= start && d < end) perHour[d.getHours()] += e.points;
+      });
+      let run = base;
+      ds.data = chart.data.labels.map((_, h)=> h === 0 ? base : (run += perHour[h - 1]));
+      ds.tension = 0.15;
+      ds.pointRadius = ds.data.map((v, h)=> h === ds.data.length - 1 ? 5 : (h > 0 && v !== ds.data[h - 1] ? 3 : 0));
+    });
+    const x = chart.options.scales.x;
+    x.min = undefined; x.max = undefined; x.ticks.maxTicksLimit = 7;
+    fitY(0, chart.data.labels.length - 1);
+    chart.update();
+    render();
+  };
+
+  const tt = chart.options.plugins.tooltip.callbacks;
+  tt.title = items=> dayIdx === null
+    ? "Tag " + items[0].label
+    : `${dayName(dayIdx)} · ${items[0].label === "jetzt" ? "jetzt" : items[0].label + " Uhr"}`;
+  tt.label = item=>{
+    const d = item.dataset.data, i = item.dataIndex;
+    const gain = i > 0 ? d[i] - d[i-1] : (dayIdx === null ? d[0] : 0);
+    return ` ${item.dataset.label}: ${item.formattedValue}${gain ? ` (+${gain})` : ""}`;
+  };
+
   const render = ()=>{
+    if(dayIdx !== null){
+      bar.innerHTML =
+        `<button class="zoom-arrow" data-z="dprev" aria-label="Tag davor" ${dayIdx > 0 ? "" : "disabled"}>‹</button>` +
+        `<button data-z="all">Alles</button>` +
+        (sizes.includes(3) ? `<button data-z="back">3 Tage</button>` : "") +
+        `<button data-z="day" class="on">1 Tag</button>` +
+        `<button class="zoom-arrow" data-z="dnext" aria-label="Tag danach" ${dayIdx < last ? "" : "disabled"}>›</button>`;
+      hint.textContent = `${dayName(dayIdx)} · Verlauf über die Stunden`;
+      return;
+    }
     const w = max - min + 1, zoomed = w < total;
     bar.innerHTML =
       `<button class="zoom-arrow" data-z="prev" aria-label="Früher" ${zoomed && min > 0 ? "" : "disabled"}>‹</button>` +
       `<button data-z="all" class="${zoomed ? "" : "on"}">Alles</button>` +
       sizes.map(n=> `<button data-z="${n}" class="${zoomed && w === n && max === last ? "on" : ""}">${n} Tage</button>`).join("") +
+      `<button data-z="day">1 Tag</button>` +
       `<button class="zoom-arrow" data-z="next" aria-label="Später" ${zoomed && max < last ? "" : "disabled"}>›</button>`;
     hint.textContent = zoomed
-      ? `${min + 1}. bis ${max + 1}. · ${sizes.some(n=> n < w) ? "tippe auf den Graphen zum weiter Zoomen" : "„Alles“ zoomt wieder raus"}`
+      ? `${min + 1}. bis ${max + 1}. · tippe auf einen Tag zum weiter Zoomen`
       : "Tippe auf den Graphen, um näher ranzuzoomen";
   };
   bar.onclick = e=>{
     const b = e.target.closest("button[data-z]"); if(!b || b.disabled) return;
     const z = b.dataset.z, w = max - min + 1;
     if(z === "all") apply(0, last);
+    else if(z === "day") showDay(dayIdx === null ? last : dayIdx);
+    else if(z === "dprev") showDay(dayIdx - 1);
+    else if(z === "dnext") showDay(dayIdx + 1);
+    else if(z === "back"){ const d = dayIdx; apply(d - 1, d + 1); }
     else if(z === "prev") apply(min - Math.max(1, Math.floor(w / 2)), max - Math.max(1, Math.floor(w / 2)));
     else if(z === "next") apply(min + Math.max(1, Math.floor(w / 2)), max + Math.max(1, Math.floor(w / 2)));
     else apply(last - Number(z) + 1, last);
   };
   chart.options.onClick = (evt)=>{
-    const w = max - min + 1;
-    const next = sizes.find(n=> n < w);
-    if(!next) return; // tiefste Stufe erreicht: Tippen zeigt nur den Tooltip, rauszoomen per Chip
+    if(dayIdx !== null) return; // Tagesansicht ist die tiefste Stufe: Tippen zeigt nur den Tooltip
     let c = Math.round(chart.scales.x.getValueForPixel(evt.x));
     if(!Number.isFinite(c)) c = Math.round((min + max) / 2);
     c = Math.max(min, Math.min(max, c));
+    const w = max - min + 1;
+    const next = sizes.find(n=> n < w);
+    if(!next){ showDay(c); return; }
     const lo = c - Math.floor(next / 2);
     apply(lo, lo + next - 1);
   };
@@ -3972,7 +4043,7 @@ async function toggleNotifications(){
 }
 
 // Neue Version auf GitHub? Dann App einmal neu laden (sonst laufen Handys tagelang mit altem Code)
-const APP_VERSION = "202611030956";
+const APP_VERSION = "202612012315";
 async function checkForUpdate(){
   try{
     const r = await fetch("version.txt?t=" + Date.now(), { cache: "no-store" });
